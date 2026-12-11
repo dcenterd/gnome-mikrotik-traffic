@@ -3,7 +3,7 @@
     "name": "MikroTik Traffic Monitor",
     "description": "Shows live RX/TX traffic for MikroTik RouterOS interfaces in the top panel, with a graph of the last hour for each monitored interface. Reads data via the RouterOS REST API or SNMP v2c.",
     "shell-version": ["45", "46", "47", "48"],
-    "url": "",
+    "url": "https://github.com/dcenterd/gnome-mikrotik-traffic",
     "version": 3,
     "version-name": "1.2.0",
     "settings-schema": "org.gnome.shell.extensions.mikrotik-traffic",
