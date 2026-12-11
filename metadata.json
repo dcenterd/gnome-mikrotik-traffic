@@ -1,7 +1,7 @@
 {
     "uuid": "mikrotik-traffic@local.dev",
     "name": "MikroTik Traffic Monitor",
-    "description": "Shows live RX/TX traffic for a MikroTik RouterOS interface in the top panel, with a text-based (sparkline) graph of the last hour.",
+    "description": "Shows live RX/TX traffic for MikroTik RouterOS interfaces in the top panel, with a graph of the last hour for each monitored interface. Reads data via the RouterOS REST API or SNMP v2c.",
     "shell-version": ["45", "46", "47", "48"],
     "url": "",
     "version": 3,
