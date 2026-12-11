@@ -4,6 +4,8 @@ A GNOME Shell extension that displays live receive (RX) and transmit (TX) traffi
 
 The extension also provides a text-based graph showing the last hour of traffic samples.
 
+![MikroTik Traffic Monitor popup](screenshot/popup.png)
+
 ## Requirements
 
 - GNOME Shell 45, 46, 47, or 48
