@@ -19,15 +19,15 @@ From the extension directory:
 
 ```bash
 glib-compile-schemas schemas
-mkdir -p ~/.local/share/gnome-shell/extensions/mikrotik-traffic@local.dev
-cp extension.js snmp.js metadata.json prefs.js stylesheet.css ~/.local/share/gnome-shell/extensions/mikrotik-traffic@local.dev/
-cp -r schemas ~/.local/share/gnome-shell/extensions/mikrotik-traffic@local.dev/
+mkdir -p ~/.local/share/gnome-shell/extensions/gnome-mikrotik-traffic@dcenterd.github.io
+cp extension.js snmp.js metadata.json prefs.js stylesheet.css ~/.local/share/gnome-shell/extensions/gnome-mikrotik-traffic@dcenterd.github.io/
+cp -r schemas ~/.local/share/gnome-shell/extensions/gnome-mikrotik-traffic@dcenterd.github.io/
 ```
 
 Enable the extension:
 
 ```bash
-gnome-extensions enable mikrotik-traffic@local.dev
+gnome-extensions enable gnome-mikrotik-traffic@dcenterd.github.io
 ```
 
 On X11, press `Alt+F2`, enter `r`, and press Enter to reload GNOME Shell. On Wayland, log out and back in.
@@ -54,7 +54,7 @@ The extension reads `ifHCInOctets` / `ifHCOutOctets` and computes bits per secon
 Open the preferences window:
 
 ```bash
-gnome-extensions prefs mikrotik-traffic@local.dev
+gnome-extensions prefs gnome-mikrotik-traffic@dcenterd.github.io
 ```
 
 Configure:
@@ -99,14 +99,14 @@ Check that:
 To inspect the extension state:
 
 ```bash
-gnome-extensions info mikrotik-traffic@local.dev
+gnome-extensions info gnome-mikrotik-traffic@dcenterd.github.io
 ```
 
 To disable and re-enable it:
 
 ```bash
-gnome-extensions disable mikrotik-traffic@local.dev
-gnome-extensions enable mikrotik-traffic@local.dev
+gnome-extensions disable gnome-mikrotik-traffic@dcenterd.github.io
+gnome-extensions enable gnome-mikrotik-traffic@dcenterd.github.io
 ```
 
 ## Changelog
