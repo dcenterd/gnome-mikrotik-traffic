@@ -2,7 +2,7 @@
 
 A GNOME Shell extension that displays live receive (RX) and transmit (TX) traffic for a MikroTik RouterOS interface in the top panel.
 
-The extension also provides a text-based graph showing the last hour of traffic samples.
+Each monitored interface gets its own live graph (RX and TX) covering up to the last hour. Several interfaces can be monitored at once.
 
 ![MikroTik Traffic Monitor popup](screenshot/popup.png)
 
@@ -66,11 +66,11 @@ Configure:
 - HTTPS usage
 - Certificate validation behavior
 - RouterOS username and password
-- Interface name, such as `ether1`
+- Interface name(s), comma-separated, such as `ether1` or `ether1, wlan1`
 - Whether to monitor received traffic (RX)
 - Whether to monitor transmitted traffic (TX)
 - Poll interval from 1 to 300 seconds
-- Graph width from 20 to 120 characters
+- Graph width from 200 to 600 pixels
 
 The default poll interval is 1 second. The password is stored in plain text in GNOME settings, so use a dedicated read-only RouterOS account.
 
@@ -78,11 +78,10 @@ Use the **Apply** button in the preferences window to save changes and restart t
 
 ## Usage
 
-The top-panel indicator shows the current RX and TX rates. Click it to view:
+The top-panel indicator shows the current RX and TX rates of the first interface in the list. Click it to view:
 
 - Connection status
-- RX history for the last hour
-- TX history for the last hour
+- One section per monitored interface with its current RX/TX rates and a graph of the last hour (RX in blue, TX in green, with an auto-scaling vertical axis)
 - A manual **Refresh now** action
 - A shortcut to the extension settings
 
@@ -111,6 +110,13 @@ gnome-extensions enable mikrotik-traffic@local.dev
 ```
 
 ## Changelog
+
+### 1.2.0
+
+- Monitor multiple interfaces at once (comma-separated list in preferences), each with its own section in the menu.
+- Replaced the text sparkline with a real drawn graph: filled RX/TX lines, auto-scaling axis and time labels.
+- The graph width setting is now in pixels (200-600); a previously saved value resets to the default of 320.
+- Fixed the indicator sometimes freezing until a setting was changed: SNMP requests now have a hard timeout plus a poll watchdog, and REST mode keeps at most one request per interface in flight instead of letting them pile up.
 
 ### 1.1.0
 

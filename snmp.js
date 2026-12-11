@@ -2,9 +2,41 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-Gio._promisify(Gio.SocketClient.prototype, 'connect_to_host_async', 'connect_to_host_finish');
-Gio._promisify(Gio.OutputStream.prototype, 'write_bytes_async', 'write_bytes_finish');
 Gio._promisify(Gio.InputStream.prototype, 'read_bytes_async', 'read_bytes_finish');
+Gio._promisify(Gio.Resolver.prototype, 'lookup_by_name_async', 'lookup_by_name_finish');
+
+// Settle with `promise`, or reject with `message` after `ms` milliseconds,
+// whichever comes first. The rejection does not depend on `promise` ever
+// settling. `onTimeout` runs when the deadline wins (e.g. to cancel I/O).
+export function withTimeout(promise, ms, message, onTimeout = null) {
+    return new Promise((resolve, reject) => {
+        let timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, Math.max(1, Math.round(ms)), () => {
+            timer = 0;
+            try {
+                onTimeout?.();
+            } catch (_e) {
+                // ignore
+            }
+            reject(new Error(message));
+            return GLib.SOURCE_REMOVE;
+        });
+        const clear = () => {
+            if (timer) {
+                GLib.source_remove(timer);
+                timer = 0;
+            }
+        };
+        promise.then(
+            v => {
+                clear();
+                resolve(v);
+            },
+            e => {
+                clear();
+                reject(e);
+            });
+    });
+}
 
 const TAG_INTEGER = 0x02;
 const TAG_OCTET_STRING = 0x04;
@@ -221,49 +253,68 @@ export class SnmpClient {
         this.timeout = timeout;
     }
 
+    // Resolve the router address. IP literals need no lookup; host names go
+    // through the resolver, bounded by our own timer.
+    async _resolve() {
+        let addr = Gio.InetAddress.new_from_string(this.host);
+        if (!addr) {
+            const cancellable = new Gio.Cancellable();
+            const list = await withTimeout(
+                Gio.Resolver.get_default().lookup_by_name_async(this.host, cancellable),
+                this.timeout * 1000,
+                `Cannot resolve "${this.host}"`,
+                () => cancellable.cancel());
+            addr = list?.[0];
+            if (!addr)
+                throw new Error(`Cannot resolve "${this.host}"`);
+        }
+        return new Gio.InetSocketAddress({address: addr, port: this.port});
+    }
+
+    // One request/response exchange. Always settles within `timeout`
+    // seconds: the deadline rejects the promise itself instead of relying on
+    // Gio cancellation, which does not always wake a pending operation.
     async _request(pduTag, oids) {
         const requestId = 1 + Math.floor(Math.random() * 0x7ffffffe);
         const packet = buildRequest(pduTag, this.community, requestId, oids);
+        const deadline = GLib.get_monotonic_time() + this.timeout * 1e6;
 
+        const address = await this._resolve();
+        const remainingMs = Math.max(1, (deadline - GLib.get_monotonic_time()) / 1000);
+
+        // A plain UDP socket: connect() only records the peer, so nothing
+        // here can block or wait on the network.
+        const socket = Gio.Socket.new(
+            address.get_family(), Gio.SocketType.DATAGRAM, Gio.SocketProtocol.UDP);
         const cancellable = new Gio.Cancellable();
-        let timedOut = false;
-        const timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, this.timeout, () => {
-            timedOut = true;
-            cancellable.cancel();
-            return GLib.SOURCE_REMOVE;
-        });
-
-        const client = new Gio.SocketClient({
-            protocol: Gio.SocketProtocol.UDP,
-            type: Gio.SocketType.DATAGRAM,
-        });
-        let conn = null;
         try {
-            conn = await client.connect_to_host_async(
-                `${this.host}:${this.port}`, this.port, cancellable);
-            await conn.get_output_stream().write_bytes_async(
-                new GLib.Bytes(packet), GLib.PRIORITY_DEFAULT, cancellable);
+            socket.connect(address, null);
+            const conn = socket.connection_factory_create_connection();
+            socket.send(packet, null);
 
-            // Ignore stray datagrams until ours arrives (or the timeout hits).
-            for (;;) {
-                const bytes = await conn.get_input_stream().read_bytes_async(
-                    65535, GLib.PRIORITY_DEFAULT, cancellable);
-                const resp = parseResponse(new Uint8Array(bytes.toArray()));
-                if (resp.requestId !== requestId)
-                    continue;
-                if (resp.error)
-                    throw new Error(`SNMP error: ${resp.error}`);
-                return resp.varbinds;
-            }
-        } catch (e) {
-            if (timedOut)
-                throw new Error('SNMP timeout (check host, port, community, router SNMP ACL)');
-            throw e;
+            const input = conn.get_input_stream();
+            const exchange = (async () => {
+                // Ignore stray datagrams until ours arrives (or the timeout hits).
+                for (;;) {
+                    const bytes = await input.read_bytes_async(
+                        65535, GLib.PRIORITY_DEFAULT, cancellable);
+                    const resp = parseResponse(new Uint8Array(bytes.toArray()));
+                    if (resp.requestId !== requestId)
+                        continue;
+                    if (resp.error)
+                        throw new Error(`SNMP error: ${resp.error}`);
+                    return resp.varbinds;
+                }
+            })();
+            return await withTimeout(
+                exchange,
+                remainingMs,
+                'SNMP timeout (check host, port, community, router SNMP ACL)',
+                () => cancellable.cancel());
         } finally {
-            if (!timedOut)
-                GLib.source_remove(timer);
+            cancellable.cancel();
             try {
-                conn?.close(null);
+                socket.close();
             } catch (_e) {
                 // ignore
             }

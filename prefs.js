@@ -67,11 +67,11 @@ export default class MikrotikTrafficPreferences extends ExtensionPreferences {
 
         this._addEntryRow(monGroup, settings, 'router-host', 'Router host / IP');
 
-        this._addEntryRow(monGroup, settings, 'interface-name', 'Interface name (e.g. ether1)');
+        this._addEntryRow(monGroup, settings, 'interface-name', 'Interface name(s), comma-separated (e.g. ether1, wlan1)');
         this._addSwitchRow(monGroup, settings, 'monitor-rx', 'Monitor receive traffic (RX)');
         this._addSwitchRow(monGroup, settings, 'monitor-tx', 'Monitor transmit traffic (TX)');
         this._addSpinRow(monGroup, settings, 'poll-interval', 'Poll interval (seconds)', 1, 300);
-        this._addSpinRow(monGroup, settings, 'graph-width', 'Graph width (characters)', 20, 120);
+        this._addSpinRow(monGroup, settings, 'graph-width', 'Graph width (pixels)', 200, 600);
 
         const applyRow = new Adw.ActionRow({
             title: 'Apply settings',

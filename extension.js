@@ -1,5 +1,6 @@
 import St from 'gi://St';
 import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
 import Soup from 'gi://Soup';
 import Clutter from 'gi://Clutter';
@@ -9,10 +10,18 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
-import {SnmpClient, OID_HC_IN_OCTETS, OID_HC_OUT_OCTETS} from './snmp.js';
+import {SnmpClient, OID_HC_IN_OCTETS, OID_HC_OUT_OCTETS, withTimeout} from './snmp.js';
 
 const HISTORY_SECONDS = 3600; // keep one hour of samples
-const SPARK_CHARS = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+const RX_COLOR = [0.208, 0.518, 0.894]; // #3584e4
+const TX_COLOR = [0.180, 0.761, 0.494]; // #2ec27e
+const RX_HEX = '#3584e4';
+const TX_HEX = '#2ec27e';
+const GRAPH_HEIGHT = 100;
+// A poll still running after this long is abandoned so polling can resume.
+const SNMP_POLL_DEADLINE_MS = 15000;
+// REST requests older than this are cancelled and retried.
+const REST_STALE_SECONDS = 10;
 
 function formatBits(bps) {
     if (bps === null || bps === undefined || isNaN(bps))
@@ -27,35 +36,47 @@ function formatBits(bps) {
     return `${v.toFixed(1)}${units[i]}`;
 }
 
-// Turn an array of numeric samples into a fixed-width text sparkline.
-function sparkline(values, width) {
-    if (!values || values.length === 0)
-        return ''.padEnd(width, '·');
+function niceMax(v) {
+    const exp = Math.pow(10, Math.floor(Math.log10(v)));
+    const f = v / exp;
+    const n = f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10;
+    return n * exp;
+}
 
-    const buckets = new Array(width).fill(null);
-    const n = values.length;
-    for (let i = 0; i < width; i++) {
-        const start = Math.floor((i * n) / width);
-        const end = Math.max(start + 1, Math.floor(((i + 1) * n) / width));
-        const slice = values.slice(start, end);
-        if (slice.length > 0)
-            buckets[i] = slice.reduce((a, b) => a + b, 0) / slice.length;
+function formatSpan(seconds) {
+    if (seconds >= 3540)
+        return '1h ago';
+    if (seconds >= 120)
+        return `${Math.round(seconds / 60)}m ago`;
+    return `${Math.round(seconds)}s ago`;
+}
+
+// Reduce samples to at most `width` points (averaging per pixel column).
+function decimate(pts, t0, span, width) {
+    const out = [];
+    if (pts.length <= width) {
+        for (const p of pts) {
+            if (p.t >= t0)
+                out.push({t: p.t, x: ((p.t - t0) / span) * width, v: p.v});
+        }
+        return out;
     }
-
-    const known = buckets.filter(v => v !== null);
-    const maxV = known.length ? Math.max(...known, 1) : 1;
-
-    return buckets
-        .map(v => {
-            if (v === null)
-                return ' ';
-            const idx = Math.min(
-                SPARK_CHARS.length - 1,
-                Math.floor((v / maxV) * (SPARK_CHARS.length - 1))
-            );
-            return SPARK_CHARS[idx];
-        })
-        .join('');
+    const sum = new Array(width).fill(0);
+    const cnt = new Array(width).fill(0);
+    const tsum = new Array(width).fill(0);
+    for (const p of pts) {
+        if (p.t < t0)
+            continue;
+        const c = Math.min(width - 1, Math.floor(((p.t - t0) / span) * width));
+        sum[c] += p.v;
+        tsum[c] += p.t;
+        cnt[c]++;
+    }
+    for (let c = 0; c < width; c++) {
+        if (cnt[c] > 0)
+            out.push({t: tsum[c] / cnt[c], x: c + 0.5, v: sum[c] / cnt[c]});
+    }
+    return out;
 }
 
 const MikrotikIndicator = GObject.registerClass(
@@ -68,12 +89,14 @@ class MikrotikIndicator extends PanelMenu.Button {
         this._session = new Soup.Session();
         this._session.timeout = 8;
         this._timeoutId = null;
+        this._generation = 0;
         this._settingsChangedId = this._settings.connect('changed', () => {
             this._applySettings();
         });
 
-        this._rxHistory = []; // [{t, v}]
-        this._txHistory = [];
+        this._names = [];
+        this._data = new Map(); // name -> {rx, tx, header, area}
+        this._restInflight = new Map(); // name -> {cancellable, started}
         this._resetSnmpState();
 
         const box = new St.BoxLayout({style_class: 'mikrotik-panel-box'});
@@ -86,7 +109,20 @@ class MikrotikIndicator extends PanelMenu.Button {
         this.add_child(box);
 
         this._buildMenu();
+        this._rebuildInterfaces();
+
+        this._menuOpenId = this.menu.connect('open-state-changed', (_m, open) => {
+            if (open)
+                this._queueRepaint();
+        });
+
         this._startPolling();
+    }
+
+    _parseInterfaces() {
+        const raw = this._settings.get_string('interface-name');
+        const names = raw.split(',').map(n => n.trim()).filter(n => n.length > 0);
+        return [...new Set(names)];
     }
 
     _buildMenu() {
@@ -95,22 +131,10 @@ class MikrotikIndicator extends PanelMenu.Button {
             style_class: 'mikrotik-status-item',
         });
         this.menu.addMenuItem(this._statusItem);
-
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        this.menu.addMenuItem(
-            new PopupMenu.PopupMenuItem('RX — last hour', {reactive: false})
-        );
-        this._rxGraphItem = new PopupMenu.PopupMenuItem('', {reactive: false});
-        this._rxGraphItem.label.add_style_class_name('mikrotik-graph-label');
-        this.menu.addMenuItem(this._rxGraphItem);
-
-        this.menu.addMenuItem(
-            new PopupMenu.PopupMenuItem('TX — last hour', {reactive: false})
-        );
-        this._txGraphItem = new PopupMenu.PopupMenuItem('', {reactive: false});
-        this._txGraphItem.label.add_style_class_name('mikrotik-graph-label');
-        this.menu.addMenuItem(this._txGraphItem);
+        this._ifaceSection = new PopupMenu.PopupMenuSection();
+        this.menu.addMenuItem(this._ifaceSection);
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
@@ -123,6 +147,145 @@ class MikrotikIndicator extends PanelMenu.Button {
         this.menu.addMenuItem(settingsItem);
     }
 
+    // One header line + one graph per monitored interface.
+    _rebuildInterfaces() {
+        this._ifaceSection.removeAll();
+        this._data.clear();
+        this._names = this._parseInterfaces();
+
+        const width = this._settings.get_int('graph-width');
+        for (const name of this._names) {
+            const headerItem = new PopupMenu.PopupMenuItem('', {reactive: false});
+            headerItem.label.clutter_text.set_markup(
+                `<b>${GLib.markup_escape_text(name, -1)}</b>  …`);
+            this._ifaceSection.addMenuItem(headerItem);
+
+            const area = new St.DrawingArea({
+                width,
+                height: GRAPH_HEIGHT,
+                x_expand: true,
+                style_class: 'mikrotik-graph',
+            });
+            const entry = {rx: [], tx: [], header: headerItem.label, area};
+            area.connect('repaint', () => this._drawGraph(area, entry));
+
+            const areaItem = new PopupMenu.PopupBaseMenuItem({reactive: false});
+            areaItem.add_child(area);
+            this._ifaceSection.addMenuItem(areaItem);
+
+            this._data.set(name, entry);
+        }
+    }
+
+    _queueRepaint() {
+        if (!this.menu.isOpen)
+            return;
+        for (const d of this._data.values())
+            d.area.queue_repaint();
+    }
+
+    _drawGraph(area, d) {
+        const cr = area.get_context();
+        const [w, h] = area.get_surface_size();
+        const fg = area.get_theme_node().get_foreground_color();
+        const fr = fg.red / 255, fgn = fg.green / 255, fb = fg.blue / 255;
+
+        const showRx = this._settings.get_boolean('monitor-rx');
+        const showTx = this._settings.get_boolean('monitor-tx');
+        const interval = this._settings.get_int('poll-interval');
+        const gapLimit = Math.max(30, interval * 5);
+
+        const now = GLib.get_monotonic_time() / 1e6;
+        const series = [];
+        if (showRx)
+            series.push({pts: d.rx, color: RX_COLOR});
+        if (showTx)
+            series.push({pts: d.tx, color: TX_COLOR});
+
+        let oldest = now;
+        for (const s of series) {
+            if (s.pts.length > 0)
+                oldest = Math.min(oldest, s.pts[0].t);
+        }
+        const span = Math.min(HISTORY_SECONDS, Math.max(60, now - oldest));
+        const t0 = now - span;
+
+        const plotTop = 14;
+        const plotBottom = h - 14;
+        const plotH = plotBottom - plotTop;
+
+        let peak = 0;
+        for (const s of series) {
+            s.dec = decimate(s.pts, t0, span, w);
+            for (const p of s.dec)
+                peak = Math.max(peak, p.v);
+        }
+        const maxV = niceMax(Math.max(peak, 1000));
+        const yOf = v => plotBottom - (v / maxV) * plotH;
+
+        // Grid
+        cr.setLineWidth(1);
+        cr.setSourceRGBA(fr, fgn, fb, 0.15);
+        for (const f of [0, 0.5, 1]) {
+            const y = Math.round(plotBottom - f * plotH) + 0.5;
+            cr.moveTo(0, y);
+            cr.lineTo(w, y);
+            cr.stroke();
+        }
+
+        // Labels
+        cr.selectFontFace('Sans', 0, 0);
+        cr.setFontSize(10);
+        cr.setSourceRGBA(fr, fgn, fb, 0.65);
+        cr.moveTo(2, 10);
+        cr.showText(formatBits(maxV));
+        cr.moveTo(2, h - 2);
+        cr.showText(formatSpan(span));
+        const nowExt = cr.textExtents('now');
+        cr.moveTo(w - nowExt.width - 2, h - 2);
+        cr.showText('now');
+
+        // Series
+        for (const s of series) {
+            const [r, g, b] = s.color;
+            const segs = [];
+            let cur = null;
+            let prevT = null;
+            for (const p of s.dec) {
+                if (cur === null || p.t - prevT > gapLimit) {
+                    cur = [];
+                    segs.push(cur);
+                }
+                cur.push(p);
+                prevT = p.t;
+            }
+            for (const seg of segs) {
+                if (seg.length === 1) {
+                    cr.setSourceRGBA(r, g, b, 1);
+                    cr.rectangle(seg[0].x - 1, yOf(seg[0].v), 2, 2);
+                    cr.fill();
+                    continue;
+                }
+                cr.moveTo(seg[0].x, plotBottom);
+                for (const p of seg)
+                    cr.lineTo(p.x, yOf(p.v));
+                cr.lineTo(seg[seg.length - 1].x, plotBottom);
+                cr.closePath();
+                cr.setSourceRGBA(r, g, b, 0.18);
+                cr.fill();
+
+                cr.moveTo(seg[0].x, yOf(seg[0].v));
+                for (const p of seg)
+                    cr.lineTo(p.x, yOf(p.v));
+                cr.setLineWidth(1.5);
+                cr.setSourceRGBA(r, g, b, 1);
+                cr.stroke();
+            }
+        }
+
+        cr.$dispose();
+    }
+
     _startPolling() {
         this._stopPolling();
         this._poll();
@@ -131,7 +294,13 @@ class MikrotikIndicator extends PanelMenu.Button {
             GLib.PRIORITY_DEFAULT,
             interval,
             () => {
-                this._poll();
+                // An exception escaping this callback would remove the
+                // timer and stop polling for good, so never let one out.
+                try {
+                    this._poll();
+                } catch (e) {
+                    logError(e, 'mikrotik-traffic: poll failed');
+                }
                 return GLib.SOURCE_CONTINUE;
             }
         );
@@ -145,21 +314,45 @@ class MikrotikIndicator extends PanelMenu.Button {
     }
 
     _resetSnmpState() {
-        this._snmpIfIndex = null;
-        this._snmpIfName = null;
-        this._snmpLast = null; // {t, rx, tx} BigInt counters
+        this._snmpIdx = new Map(); // name -> ifIndex
+        this._snmpLast = new Map(); // name -> {t, rx, tx} BigInt counters
         this._snmpBusy = false;
-        this._snmpGeneration = (this._snmpGeneration ?? 0) + 1;
+        this._snmpPollToken = 0;
+        this._generation++;
+    }
+
+    _cancelRest() {
+        for (const req of this._restInflight.values())
+            req.cancellable.cancel();
+        this._restInflight.clear();
     }
 
     _applySettings() {
-        this._rxHistory = [];
-        this._txHistory = [];
+        this._cancelRest();
         this._resetSnmpState();
+        this._rebuildInterfaces();
+        this._label.set_text('↓-- ↑--');
         this._startPolling();
     }
 
+    // Returns false (and shows an error) if the settings are unusable.
+    _checkConfig() {
+        const host = this._settings.get_string('router-host');
+        if (!host || this._names.length === 0) {
+            this._onError('Not configured — set host & interface in Settings');
+            return false;
+        }
+        if (!this._settings.get_boolean('monitor-rx') &&
+            !this._settings.get_boolean('monitor-tx')) {
+            this._onError('Select receive or transmit traffic in Settings');
+            return false;
+        }
+        return true;
+    }
+
     _poll() {
+        if (!this._checkConfig())
+            return;
         if (this._settings.get_string('data-source') === 'snmp')
             this._pollSnmp();
         else
@@ -171,52 +364,69 @@ class MikrotikIndicator extends PanelMenu.Button {
             return;
 
         const host = this._settings.get_string('router-host');
-        const iface = this._settings.get_string('interface-name');
+        const names = [...this._names];
         const monitorRx = this._settings.get_boolean('monitor-rx');
         const monitorTx = this._settings.get_boolean('monitor-tx');
 
-        if (!host || !iface) {
-            this._onError('Not configured — set host & interface in Settings');
-            return;
-        }
-        if (!monitorRx && !monitorTx) {
-            this._onError('Select receive or transmit traffic in Settings');
-            return;
-        }
-
-        const generation = this._snmpGeneration;
+        const generation = this._generation;
+        // A token per poll: if the watchdog gives up on this poll, its late
+        // results (if any ever arrive) are ignored.
+        const token = ++this._snmpPollToken;
+        const current = () =>
+            generation === this._generation && token === this._snmpPollToken;
         this._snmpBusy = true;
         try {
-            const client = new SnmpClient({
-                host,
-                port: this._settings.get_int('snmp-port'),
-                community: this._settings.get_string('snmp-community'),
-            });
-
-            if (this._snmpIfIndex === null || this._snmpIfName !== iface) {
-                const idx = await client.findInterfaceIndex(iface);
-                if (generation !== this._snmpGeneration)
-                    return;
-                this._snmpIfIndex = idx;
-                this._snmpIfName = iface;
-                this._snmpLast = null;
+            await withTimeout(
+                this._snmpExchange(host, names, monitorRx, monitorTx, current),
+                SNMP_POLL_DEADLINE_MS,
+                'SNMP poll stalled, retrying');
+        } catch (e) {
+            if (current()) {
+                this._snmpIdx.clear(); // re-resolve next time
+                this._onError(e.message);
             }
+        } finally {
+            if (current()) {
+                this._snmpPollToken++; // drop anything still in flight
+                this._snmpBusy = false;
+            }
+        }
+    }
 
-            const idx = this._snmpIfIndex;
-            const vbs = await client.get([
-                `${OID_HC_IN_OCTETS}.${idx}`,
-                `${OID_HC_OUT_OCTETS}.${idx}`,
-            ]);
-            if (generation !== this._snmpGeneration)
+    async _snmpExchange(host, names, monitorRx, monitorTx, current) {
+        const client = new SnmpClient({
+            host,
+            port: this._settings.get_int('snmp-port'),
+            community: this._settings.get_string('snmp-community'),
+        });
+
+        for (const name of names) {
+            if (this._snmpIdx.has(name))
+                continue;
+            const idx = await client.findInterfaceIndex(name);
+            if (!current())
                 return;
+            this._snmpIdx.set(name, idx);
+        }
 
-            const now = GLib.get_monotonic_time() / 1e6;
-            const cur = {t: now, rx: vbs[0].value, tx: vbs[1].value};
-            const last = this._snmpLast;
-            this._snmpLast = cur;
+        const oids = [];
+        for (const name of names) {
+            const idx = this._snmpIdx.get(name);
+            oids.push(`${OID_HC_IN_OCTETS}.${idx}`, `${OID_HC_OUT_OCTETS}.${idx}`);
+        }
+        const vbs = await client.get(oids);
+        if (!current())
+            return;
+
+        const now = GLib.get_monotonic_time() / 1e6;
+        let collecting = false;
+        names.forEach((name, i) => {
+            const cur = {t: now, rx: vbs[2 * i].value, tx: vbs[2 * i + 1].value};
+            const last = this._snmpLast.get(name);
+            this._snmpLast.set(name, cur);
 
             if (!last) {
-                this._statusItem.label.set_text('Collecting first SNMP sample…');
+                collecting = true;
                 return;
             }
             const dt = cur.t - last.t;
@@ -226,39 +436,42 @@ class MikrotikIndicator extends PanelMenu.Button {
             }
             const rate = (a, b) => Math.round(Number(a - b) * 8 / dt);
             this._onData(
+                name,
                 monitorRx ? rate(cur.rx, last.rx) : null,
                 monitorTx ? rate(cur.tx, last.tx) : null
             );
-        } catch (e) {
-            if (generation === this._snmpGeneration) {
-                this._snmpIfIndex = null; // re-resolve next time
-                this._onError(e.message);
-            }
-        } finally {
-            if (generation === this._snmpGeneration)
-                this._snmpBusy = false;
-        }
+        });
+        if (collecting)
+            this._statusItem.label.set_text('Collecting first SNMP sample…');
     }
 
     _pollRest() {
+        for (const name of this._names)
+            this._pollRestInterface(name);
+    }
+
+    _pollRestInterface(iface) {
+        // At most one request per interface: RouterOS takes about a second
+        // to answer monitor-traffic, so with short intervals requests would
+        // otherwise pile up and the display would fall further behind.
+        const now = GLib.get_monotonic_time() / 1e6;
+        const pending = this._restInflight.get(iface);
+        if (pending) {
+            if (now - pending.started < REST_STALE_SECONDS)
+                return;
+            pending.cancellable.cancel(); // stuck: give up on it and retry
+            this._restInflight.delete(iface);
+        }
+
         const host = this._settings.get_string('router-host');
         const port = this._settings.get_int('router-port');
         const useHttps = this._settings.get_boolean('use-https');
         const user = this._settings.get_string('username');
         const pass = this._settings.get_string('password');
-        const iface = this._settings.get_string('interface-name');
         const ignoreCert = this._settings.get_boolean('ignore-cert-errors');
         const monitorRx = this._settings.get_boolean('monitor-rx');
         const monitorTx = this._settings.get_boolean('monitor-tx');
-
-        if (!host || !iface) {
-            this._onError('Not configured — set host & interface in Settings');
-            return;
-        }
-        if (!monitorRx && !monitorTx) {
-            this._onError('Select receive or transmit traffic in Settings');
-            return;
-        }
+        const generation = this._generation;
 
         const scheme = useHttps ? 'https' : 'http';
         const url = `${scheme}://${host}:${port}/rest/interface/monitor-traffic`;
@@ -287,67 +500,106 @@ class MikrotikIndicator extends PanelMenu.Button {
         if (ignoreCert)
             msg.connect('accept-certificate', () => true);
 
-        this._session.send_and_read_async(msg, GLib.PRIORITY_DEFAULT, null, (session, res) => {
+        const req = {cancellable: new Gio.Cancellable(), started: now};
+        this._restInflight.set(iface, req);
+
+        this._session.send_and_read_async(msg, GLib.PRIORITY_DEFAULT, req.cancellable, (session, res) => {
+            if (this._restInflight.get(iface) === req)
+                this._restInflight.delete(iface);
+            let bytes;
             try {
-                const bytes = session.send_and_read_finish(res);
+                bytes = session.send_and_read_finish(res);
+            } catch (e) {
+                if (generation === this._generation && !req.cancellable.is_cancelled())
+                    this._onError(e.message, iface);
+                return;
+            }
+            if (generation !== this._generation || req.cancellable.is_cancelled())
+                return;
+            try {
                 const status = msg.get_status();
                 if (status !== Soup.Status.OK) {
-                    this._onError(`HTTP ${status}`);
+                    this._onError(`HTTP ${status}`, iface);
                     return;
                 }
                 const text = new TextDecoder().decode(bytes.get_data());
                 const data = JSON.parse(text);
                 const entry = Array.isArray(data) ? data[0] : data;
                 if (!entry) {
-                    this._onError('Empty response — check interface name');
+                    this._onError(`Empty response — check interface name "${iface}"`, iface);
                     return;
                 }
                 const rx = parseInt(entry['rx-bits-per-second'] ?? 0, 10);
                 const tx = parseInt(entry['tx-bits-per-second'] ?? 0, 10);
-                this._onData(monitorRx ? rx : null, monitorTx ? tx : null);
+                this._onData(iface, monitorRx ? rx : null, monitorTx ? tx : null);
             } catch (e) {
-                this._onError(e.message);
+                this._onError(e.message, iface);
             }
         });
     }
 
-    _onData(rx, tx) {
-        const now = GLib.get_monotonic_time() / 1e6;
+    _headerMarkup(name, rx, tx) {
+        let m = `<b>${GLib.markup_escape_text(name, -1)}</b>`;
         if (rx !== null)
-            this._rxHistory.push({t: now, v: rx});
+            m += `  <span foreground="${RX_HEX}">↓ ${formatBits(rx)}</span>`;
         if (tx !== null)
-            this._txHistory.push({t: now, v: tx});
-
-        const cutoff = now - HISTORY_SECONDS;
-        this._rxHistory = this._rxHistory.filter(p => p.t >= cutoff);
-        this._txHistory = this._txHistory.filter(p => p.t >= cutoff);
-
-        this._label.set_text(`↓${formatBits(rx)} ↑${formatBits(tx)}`);
-
-        const iface = this._settings.get_string('interface-name');
-        this._statusItem.label.set_text(
-            `${iface} · ↓${formatBits(rx)} ↑${formatBits(tx)}`
-        );
-
-        const width = this._settings.get_int('graph-width');
-        this._rxGraphItem.label.set_text(
-            rx === null ? '--' : sparkline(this._rxHistory.map(p => p.v), width)
-        );
-        this._txGraphItem.label.set_text(
-            tx === null ? '--' : sparkline(this._txHistory.map(p => p.v), width)
-        );
+            m += `  <span foreground="${TX_HEX}">↑ ${formatBits(tx)}</span>`;
+        return m;
     }
 
-    _onError(message) {
-        this._label.set_text('↓err ↑err');
-        this._statusItem.label.set_text(`Error: ${message}`);
+    _onData(name, rx, tx) {
+        const d = this._data.get(name);
+        if (!d)
+            return;
+
+        const now = GLib.get_monotonic_time() / 1e6;
+        if (rx !== null)
+            d.rx.push({t: now, v: rx});
+        if (tx !== null)
+            d.tx.push({t: now, v: tx});
+
+        const cutoff = now - HISTORY_SECONDS;
+        while (d.rx.length > 0 && d.rx[0].t < cutoff)
+            d.rx.shift();
+        while (d.tx.length > 0 && d.tx[0].t < cutoff)
+            d.tx.shift();
+
+        d.header.clutter_text.set_markup(this._headerMarkup(name, rx, tx));
+        d.area.queue_repaint();
+
+        // The panel shows the first interface.
+        if (name === this._names[0]) {
+            this._label.set_text(`↓${formatBits(rx)} ↑${formatBits(tx)}`);
+            const more = this._names.length - 1;
+            this._statusItem.label.set_text(
+                more > 0
+                    ? `${this._settings.get_string('router-host')} · panel shows ${name} (+${more} more)`
+                    : `${this._settings.get_string('router-host')} · ${name}`
+            );
+        }
+    }
+
+    _onError(message, name = null) {
+        if (name === null || name === this._names[0])
+            this._label.set_text('↓err ↑err');
+        if (name !== null && this._data.has(name)) {
+            this._data.get(name).header.clutter_text.set_markup(
+                `<b>${GLib.markup_escape_text(name, -1)}</b>  ` +
+                `<span foreground="#e01b24">${GLib.markup_escape_text(message, -1)}</span>`
+            );
+        } else {
+            this._statusItem.label.set_text(`Error: ${message}`);
+        }
     }
 
     destroy() {
         this._stopPolling();
-        this._snmpGeneration++; // drop any in-flight SNMP result
+        this._cancelRest();
+        this._generation++; // drop any in-flight results
         if (this._settingsChangedId)
             this._settings.disconnect(this._settingsChangedId);
+        if (this._menuOpenId)
+            this.menu.disconnect(this._menuOpenId);
         super.destroy();
     }
 });

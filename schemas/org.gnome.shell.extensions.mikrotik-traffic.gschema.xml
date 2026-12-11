@@ -45,7 +45,7 @@
     </key>
     <key name="interface-name" type="s">
       <default>'ether1'</default>
-      <summary>Interface to monitor</summary>
+      <summary>Interface(s) to monitor, comma-separated</summary>
     </key>
     <key name="monitor-rx" type="b">
       <default>true</default>
@@ -61,9 +61,9 @@
       <summary>Polling interval in seconds</summary>
     </key>
     <key name="graph-width" type="i">
-      <range min="20" max="120"/>
-      <default>60</default>
-      <summary>Width (characters) of the text graph</summary>
+      <range min="200" max="600"/>
+      <default>320</default>
+      <summary>Width (pixels) of the traffic graph</summary>
     </key>
   </schema>
 </schemalist>
